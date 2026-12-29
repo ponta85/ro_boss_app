@@ -81,51 +81,90 @@ def in_maintenance(t, exceptions=()):
     t=parse_dt(t)
     return any(a<=t<b for a,b in maintenance_windows(t-DELTA(days=2),t+DELTA(days=2),exceptions))
 
+def _adjust_estimate_for_maintenance(estimated_at, maintenance):
+    """Move an inferred kill inside a maintenance window to its end."""
+    estimated_at=parse_dt(estimated_at)
+    windows=maintenance_windows(estimated_at-DELTA(days=2), estimated_at+DELTA(days=2), maintenance)
+    for start,end in windows:
+        if start<=estimated_at<end:
+            return end,True
+    return estimated_at,False
+
+
+def _advance_cycles(anchor, target, maximum, maintenance):
+    """Repeat inferred kills until target. At the 10% boundary keep 10%; reset on the next 10-minute tick.
+
+    If a kill estimate was shifted to maintenance end, reset at that end.
+    """
+    cycles=0
+    pending=False
+    for _ in range(100000):
+        raw=anchor+DELTA(minutes=maximum+90)
+        estimate,shifted=_adjust_estimate_for_maintenance(raw,maintenance)
+        # The supplied timeline displays 10% at raw and starts the next
+        # cycle on the following 10-minute tick.
+        if not shifted:
+            estimate=raw+DELTA(minutes=10)
+        if target<estimate:
+            pending=target>=raw
+            return anchor,cycles,pending
+        anchor=estimate
+        cycles+=1
+    raise ValueError('Too many estimated cycles; check respawn time and date range')
+
+
 def predict(place, events, t=None, maintenance=()):
     t=parse_dt(t or datetime_module.datetime.now(JST))
     a=int(place['min_min']);b=int(place['max_min'])
     if a<0 or b<a:raise ValueError('Invalid respawn range')
-    anchor=None;absent=None;seen=None;inferred=False;status='不明';uncertain=False
-    seq=sorted((e for e in events if int(e['place_id'])==int(place['id']) and parse_dt(e['at'])<=t),key=lambda e:(parse_dt(e['at']),e.get('id',0)))
+    anchor=None;absent=None;seen=None;inferred=False;status='不明'
+    seq=sorted((e for e in events if int(e['place_id'])==int(place['id']) and parse_dt(e['at'])<=t),
+               key=lambda e:(parse_dt(e['at']),e.get('id',0)))
     for e in seq:
         x=parse_dt(e['at']);kind=e['kind']
+        if anchor is not None:
+            new_anchor,cycles,_=_advance_cycles(anchor,x,b,maintenance)
+            if cycles:
+                anchor=new_anchor;absent=None;seen=None;inferred=True
+                status='他者討伐推定（周期更新）'
         if kind=='kill':
-            anchor=x;absent=None;seen=None;inferred=False;uncertain=False;status='討伐'
+            anchor=x;absent=None;seen=None;inferred=False;status='討伐'
         elif kind=='seen':
             seen=x;absent=None;status='出現確認済み（現在の存在は未保証）'
         elif kind=='absent':
             if seen is not None and x>seen:
-                anchor=seen+(x-seen)/2
-                seen=None;absent=None;inferred=True;uncertain=False;status='他者討伐推定（出現確認から）'
+                estimate=seen+(x-seen)/2
+                anchor,_=_adjust_estimate_for_maintenance(estimate,maintenance)
+                seen=None;absent=None;inferred=True;status='他者討伐推定（出現確認から）'
             elif anchor is not None:
                 elapsed=(x-anchor).total_seconds()/60
-                if elapsed>=b:
-                    if inferred:
-                        uncertain=True;status='推定後も不在（再討伐時刻不明）'
-                    elif elapsed>=b+90:
-                        anchor=anchor+DELTA(minutes=b+90)
-                        absent=None;inferred=True;status='他者討伐推定（10%到達）'
-                    else:
-                        status='最長再出現後・減衰中'
-                elif elapsed>=a:
+                if a<=elapsed<b:
                     absent=x;status='不在確認'
-                else:
-                    status='最短再出現前に不在'
+                elif elapsed<a:status='最短再出現前に不在'
+                elif elapsed>=b and elapsed<b+90:
+                    # Absent during post-maximum decline, before the next
+                    # automatic cycle: infer a kill half the respawn range
+                    # before the absence observation.
+                    estimate=x-DELTA(minutes=(b-a)/2)
+                    anchor,_=_adjust_estimate_for_maintenance(estimate,maintenance)
+                    absent=None;seen=None;inferred=True
+                    status='他者討伐推定（不在時刻から）'
+                else:status='最長再出現後・減衰中'
             else:status='不在確認（基準時刻不明）'
     if anchor is None:
-        return dict(prob=None,earliest=None,latest=None,status=status,inferred=False,maintenance=in_maintenance(t,maintenance),confidence='unknown')
+        return dict(prob=None,earliest=None,latest=None,status=status,inferred=False,
+                    maintenance=in_maintenance(t,maintenance),confidence='unknown')
+    anchor,cycles,pending=_advance_cycles(anchor,t,b,maintenance)
+    if cycles:
+        inferred=True;absent=None;seen=None;status='他者討伐推定（周期更新）'
     elapsed=(t-anchor).total_seconds()/60
-    # Automatic heuristic when 10% is reached, even without a new absence record.
-    if not inferred and seen is None and elapsed>=b+90:
-        anchor=anchor+DELTA(minutes=b+90)
-        absent=None;inferred=True;status='他者討伐推定（10%到達）'
-        elapsed=(t-anchor).total_seconds()/60
     earliest=anchor+DELTA(minutes=a);latest=anchor+DELTA(minutes=b)
-    if uncertain:
-        probability=None
+    if pending:
+        probability=0.10
+        status='推定討伐時刻待ち（メンテナンス補正含む）'
     elif seen is not None and seen>=anchor:
         probability=1.0
-    elif elapsed>=b and not inferred:
+    elif elapsed>=b:
         probability=declining_percent(elapsed,b)/100.0
     else:
         absent_elapsed=(absent-anchor).total_seconds()/60 if absent else None
@@ -133,4 +172,4 @@ def predict(place, events, t=None, maintenance=()):
     return dict(prob=round(probability*100,1) if probability is not None else None,
                 earliest=earliest.isoformat(timespec='seconds'),latest=latest.isoformat(timespec='seconds'),
                 status=status,inferred=inferred,maintenance=in_maintenance(t,maintenance),
-                confidence='unknown' if uncertain else ('estimated' if inferred else 'observed'))
+                confidence='estimated' if inferred else 'observed')
