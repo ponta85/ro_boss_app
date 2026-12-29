@@ -89,6 +89,32 @@ def delete(id):
   cur=c.execute('DELETE FROM events WHERE id=? AND version=?',(id,v))
   if cur.rowcount!=1:return jsonify(error='別の端末で変更済みです。再読み込みしてください',code='conflict'),409
  return jsonify(ok=True)
+@app.delete('/api/master/<table>/<int:ident>')
+def delete_master(table,ident):
+ if table not in FIELDS:return jsonify(error='対象外のマスターです'),404
+ version=request.args.get('version',type=int)
+ if version is None:return jsonify(error='画面を再読み込みしてください',code='stale'),409
+ try:
+  with db() as c:
+   references={
+    'bosses':[('places','boss_id'),('boss_items','boss_id')],
+    'places':[('events','place_id')],
+    'characters':[('events','character_id')],
+    'items':[('boss_items','item_id'),('event_items','item_id')],
+   }
+   for ref_table,field in references.get(table,[]):
+    if c.execute('SELECT 1 FROM '+ref_table+' WHERE '+field+'=? LIMIT 1',(ident,)).fetchone():
+     return jsonify(error='関連するデータがあるため削除できません。有効・無効を利用してください'),409
+   if table=='boss_items':
+    row=c.execute('SELECT boss_id,item_id,kind FROM boss_items WHERE id=?',(ident,)).fetchone()
+    if row and c.execute('SELECT 1 FROM event_items ei JOIN events e ON ei.event_id=e.id JOIN places p ON e.place_id=p.id WHERE p.boss_id=? AND ei.item_id=? AND ei.kind=? LIMIT 1',(row['boss_id'],row['item_id'],row['kind'])).fetchone():
+     return jsonify(error='獲得履歴で使用されているため削除できません'),409
+   cur=c.execute('DELETE FROM '+table+' WHERE id=? AND version=?',(ident,version))
+   if cur.rowcount!=1:return jsonify(error='別の端末で変更済みか、削除されています',code='conflict'),409
+  return jsonify(ok=True)
+ except sqlite3.IntegrityError:
+  return jsonify(error='関連データがあるため削除できません'),409
+
 @app.post('/api/backup')
 def backup():
  dest=(request.get_json() or {}).get('destination','')

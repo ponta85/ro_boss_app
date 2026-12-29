@@ -11,19 +11,34 @@ def parse_dt(value):
         d=datetime_module.datetime.fromisoformat(str(value))
     return d.replace(tzinfo=JST) if d.tzinfo is None else d.astimezone(JST)
 
-def cdf(elapsed, minimum, maximum):
+def spawn_percent(elapsed, minimum, maximum):
+    """User-defined score: 0 before min; 10 at min; 50 at midpoint; 100 at max."""
+    if elapsed < minimum:
+        return 0.0
     if minimum == maximum:
-        return float(elapsed >= minimum)
-    return max(0.0, min(1.0, (elapsed-minimum)/(maximum-minimum)))
+        return 100.0
+    midpoint=(minimum+maximum)/2
+    if elapsed <= midpoint:
+        return 10.0+40.0*(elapsed-minimum)/(midpoint-minimum)
+    if elapsed < maximum:
+        return 50.0+50.0*(elapsed-midpoint)/(maximum-midpoint)
+    return 100.0
+
+def cdf(elapsed, minimum, maximum):
+    return spawn_percent(elapsed,minimum,maximum)/100.0
 
 def conditional(elapsed, minimum, maximum, absent_elapsed=None):
     current=cdf(elapsed,minimum,maximum)
     if absent_elapsed is None or absent_elapsed < minimum:
         return current
     base=cdf(absent_elapsed,minimum,maximum)
-    if base >= 1.0:
+    if base>=1.0:
         return None
     return max(0.0,min(1.0,(current-base)/(1.0-base)))
+
+def declining_percent(elapsed, maximum):
+    """10 percentage points per 10 minutes after maximum, floor 10."""
+    return max(10.0,100.0-(elapsed-maximum))
 
 def maintenance_windows(start, end, exceptions=()):
     """Regular Tuesday 10-15; overrides replace that week's Tuesday.
@@ -79,20 +94,19 @@ def predict(place, events, t=None, maintenance=()):
         elif kind=='seen':
             seen=x;absent=None;status='出現確認済み（現在の存在は未保証）'
         elif kind=='absent':
-            # If we saw the boss, it must have been killed after that sighting.
             if seen is not None and x>seen:
                 anchor=seen+(x-seen)/2
-                seen=None;absent=None;inferred=True;uncertain=False;status='他者討伐推定'
+                seen=None;absent=None;inferred=True;uncertain=False;status='他者討伐推定（出現確認から）'
             elif anchor is not None:
                 elapsed=(x-anchor).total_seconds()/60
                 if elapsed>=b:
                     if inferred:
-                        # Do not silently manufacture a chain of fictitious kills.
                         uncertain=True;status='推定後も不在（再討伐時刻不明）'
+                    elif elapsed>=b+90:
+                        anchor=anchor+DELTA(minutes=b+90)
+                        absent=None;inferred=True;status='他者討伐推定（10%到達）'
                     else:
-                        # User-chosen heuristic: midpoint of the previous spawn window.
-                        anchor=anchor+DELTA(minutes=(a+b)/2)
-                        absent=None;inferred=True;status='他者討伐推定'
+                        status='最長再出現後・減衰中'
                 elif elapsed>=a:
                     absent=x;status='不在確認'
                 else:
@@ -100,14 +114,20 @@ def predict(place, events, t=None, maintenance=()):
             else:status='不在確認（基準時刻不明）'
     if anchor is None:
         return dict(prob=None,earliest=None,latest=None,status=status,inferred=False,maintenance=in_maintenance(t,maintenance),confidence='unknown')
+    elapsed=(t-anchor).total_seconds()/60
+    # Automatic heuristic when 10% is reached, even without a new absence record.
+    if not inferred and seen is None and elapsed>=b+90:
+        anchor=anchor+DELTA(minutes=b+90)
+        absent=None;inferred=True;status='他者討伐推定（10%到達）'
+        elapsed=(t-anchor).total_seconds()/60
     earliest=anchor+DELTA(minutes=a);latest=anchor+DELTA(minutes=b)
     if uncertain:
         probability=None
     elif seen is not None and seen>=anchor:
-        # Spawn was observed; 100% is confirmation of past spawn, not current presence.
         probability=1.0
+    elif elapsed>=b and not inferred:
+        probability=declining_percent(elapsed,b)/100.0
     else:
-        elapsed=(t-anchor).total_seconds()/60
         absent_elapsed=(absent-anchor).total_seconds()/60 if absent else None
         probability=conditional(elapsed,a,b,absent_elapsed)
     return dict(prob=round(probability*100,1) if probability is not None else None,
