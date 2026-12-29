@@ -88,7 +88,7 @@ def predict(place,events,t=None):
    if seen and (not anchor or seen>anchor):anchor=seen+(x-seen)/2;last_absent=None;seen=None;inferred=True;status='他者討伐推定'
    elif anchor:
     elapsed=(x-anchor).total_seconds()/60
-    if elapsed>b:
+    if elapsed>=b:
      if not inferred:anchor=anchor+datetime.timedelta(minutes=(a+b)/2);last_absent=None;inferred=True;status='他者討伐推定'
      else:status='推定後不在・要確認'
     elif elapsed>=a:last_absent=x;status='不在確認'
