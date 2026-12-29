@@ -1,4 +1,4 @@
-import sqlite3,datetime,json,uuid
+import sqlite3,datetime,json,uuid,os
 from pathlib import Path
 from flask import Flask,request,jsonify,render_template,send_from_directory
 P=Path(__file__).parent; D=P/'data'; D.mkdir(exist_ok=True); (D/'images').mkdir(exist_ok=True)
@@ -8,7 +8,7 @@ def now(): return datetime.datetime.now(JST)
 def dt(s):
  x=datetime.datetime.fromisoformat(s); return x.replace(tzinfo=JST) if x.tzinfo is None else x.astimezone(JST)
 def db():
- c=sqlite3.connect(DB,timeout=15);c.row_factory=sqlite3.Row;c.execute('PRAGMA foreign_keys=ON');return c
+ c=sqlite3.connect(DB,timeout=15);c.row_factory=sqlite3.Row;c.execute('PRAGMA foreign_keys=ON');c.execute('PRAGMA busy_timeout=15000');return c
 def query(c,q,p=()):return [dict(x) for x in c.execute(q,p)]
 SCHEMA="""CREATE TABLE IF NOT EXISTS bosses(id INTEGER PRIMARY KEY,name TEXT UNIQUE NOT NULL,image TEXT DEFAULT '',hp INTEGER DEFAULT 0,element TEXT DEFAULT '',skills TEXT DEFAULT '',memo TEXT DEFAULT '',active INTEGER DEFAULT 1);
 CREATE TABLE IF NOT EXISTS places(id INTEGER PRIMARY KEY,boss_id INTEGER REFERENCES bosses(id),map_name TEXT NOT NULL,map_code TEXT DEFAULT '',min_min INTEGER NOT NULL,max_min INTEGER NOT NULL,active INTEGER DEFAULT 1,UNIQUE(boss_id,map_name));
@@ -18,7 +18,13 @@ CREATE TABLE IF NOT EXISTS boss_items(id INTEGER PRIMARY KEY,boss_id INTEGER REF
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,place_id INTEGER REFERENCES places(id),kind TEXT NOT NULL,at TEXT NOT NULL,character_id INTEGER REFERENCES characters(id),memo TEXT DEFAULT '',created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS event_items(id INTEGER PRIMARY KEY,event_id INTEGER REFERENCES events(id) ON DELETE CASCADE,item_id INTEGER REFERENCES items(id),kind TEXT NOT NULL,qty INTEGER DEFAULT 1);
 CREATE TABLE IF NOT EXISTS maintenance(id INTEGER PRIMARY KEY,start_at TEXT,end_at TEXT,kind TEXT DEFAULT 'override',memo TEXT DEFAULT '');"""
-with db() as c:c.executescript(SCHEMA)
+with db() as c:
+ c.executescript(SCHEMA)
+ c.execute('PRAGMA journal_mode=WAL')
+ for table in ('bosses','places','characters','items','boss_items','maintenance','events'):
+  cols=[r[1] for r in c.execute('PRAGMA table_info('+table+')')]
+  if 'version' not in cols:c.execute('ALTER TABLE '+table+' ADD COLUMN version INTEGER NOT NULL DEFAULT 1')
+
 FIELDS={'bosses':['name','image','hp','element','skills','memo','active'],'places':['boss_id','map_name','map_code','min_min','max_min','active'],'characters':['name','owner','job','active'],'items':['name'],'boss_items':['boss_id','item_id','kind','rate','source'],'maintenance':['start_at','end_at','kind','memo']}
 @app.get('/')
 def index():return render_template('index.html')
@@ -44,7 +50,10 @@ def master(table):
   values=[d.get(f) for f in fs]
   with db() as c:
    if d.get('id'):
-    c.execute('UPDATE '+table+' SET '+','.join(f+'=?' for f in fs)+' WHERE id=?',values+[d['id']]);ident=d['id']
+    if 'version' not in d:return jsonify(error='編集画面を再読み込みしてください',code='stale'),409
+    cur=c.execute('UPDATE '+table+' SET '+','.join(f+'=?' for f in fs)+',version=version+1 WHERE id=? AND version=?',values+[d['id'],d['version']])
+    if cur.rowcount!=1:return jsonify(error='別の端末で変更済みです。再読み込みしてください',code='conflict'),409
+    ident=d['id']
    else:ident=c.execute('INSERT INTO '+table+' ('+','.join(fs)+') VALUES ('+','.join('?' for f in fs)+')',values).lastrowid
   return jsonify(id=ident)
  except (AssertionError,ValueError,KeyError,sqlite3.Error,TypeError):return jsonify(error='入力値・重複を確認してください'),400
@@ -57,7 +66,11 @@ def event():
   if d['kind']=='kill':assert character
   with db() as c:
    if d.get('id'):
-    ident=d['id'];c.execute('UPDATE events SET place_id=?,kind=?,at=?,character_id=?,memo=? WHERE id=?',(d['place_id'],d['kind'],at,character,d.get('memo',''),ident));c.execute('DELETE FROM event_items WHERE event_id=?',(ident,))
+    ident=d['id']
+    if 'version' not in d:return jsonify(error='編集画面を再読み込みしてください',code='stale'),409
+    cur=c.execute('UPDATE events SET place_id=?,kind=?,at=?,character_id=?,memo=?,version=version+1 WHERE id=? AND version=?',(d['place_id'],d['kind'],at,character,d.get('memo',''),ident,d['version']))
+    if cur.rowcount!=1:return jsonify(error='別の端末で変更済みです。再読み込みしてください',code='conflict'),409
+    c.execute('DELETE FROM event_items WHERE event_id=?',(ident,))
    else:ident=c.execute('INSERT INTO events(place_id,kind,at,character_id,memo,created_at) VALUES(?,?,?,?,?,?)',(d['place_id'],d['kind'],at,character,d.get('memo',''),now().isoformat())).lastrowid
    for it in d.get('items',[]) if d['kind']=='kill' else []:
     qty=int(it['qty']);assert 1<=qty<=9999
@@ -66,7 +79,11 @@ def event():
  except (AssertionError,ValueError,KeyError,sqlite3.Error,TypeError):return jsonify(error='記録内容を確認してください'),400
 @app.delete('/api/event/<int:id>')
 def delete(id):
- with db() as c:c.execute('DELETE FROM events WHERE id=?',(id,))
+ v=request.args.get('version',type=int)
+ if v is None:return jsonify(error='編集画面を再読み込みしてください',code='stale'),409
+ with db() as c:
+  cur=c.execute('DELETE FROM events WHERE id=? AND version=?',(id,v))
+  if cur.rowcount!=1:return jsonify(error='別の端末で変更済みです。再読み込みしてください',code='conflict'),409
  return jsonify(ok=True)
 @app.post('/api/backup')
 def backup():
