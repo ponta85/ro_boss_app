@@ -1,6 +1,7 @@
 import sqlite3,datetime,json,uuid,os
 from pathlib import Path
 from flask import Flask,request,jsonify,render_template,send_from_directory
+from forecast_engine import predict as predict_forecast, in_maintenance
 P=Path(__file__).parent; D=P/'data'; D.mkdir(exist_ok=True); (D/'images').mkdir(exist_ok=True)
 DB=D/'boss.db'; app=Flask(__name__); app.config['MAX_CONTENT_LENGTH']=3*1024*1024
 JST=datetime.timezone(datetime.timedelta(hours=9))
@@ -63,6 +64,9 @@ def event():
  try:
   assert d['kind'] in ('kill','seen','absent')
   at=dt(d['at']).isoformat(timespec='seconds');character=d.get('character_id') or None
+  with db() as check_db:
+   windows=query(check_db,'SELECT * FROM maintenance')
+  if in_maintenance(at,windows):return jsonify(error='メンテナンス中の討伐・出現・不在記録は登録できません'),400
   if d['kind']=='kill':assert character
   with db() as c:
    if d.get('id'):
@@ -93,32 +97,9 @@ def backup():
   with db() as source,sqlite3.connect(out) as target:source.backup(target)
   return jsonify(file=str(out))
  except (OSError,AssertionError,sqlite3.Error):return jsonify(error='バックアップ先を確認してください'),400
-def F(t,a,b):return float(t>=a) if a==b else max(0.,min(1.,(t-a)/(b-a)))
-def predict(place,events,t=None):
- t=t or now();a,b=place['min_min'],place['max_min'];anchor=None;last_absent=None;seen=None;inferred=False;status='不明'
- seq=sorted((e for e in events if e['place_id']==place['id'] and dt(e['at'])<=t),key=lambda e:(e['at'],e['id']))
- for e in seq:
-  x=dt(e['at'])
-  if e['kind']=='kill':anchor=x;last_absent=None;seen=None;inferred=False;status='討伐'
-  elif e['kind']=='seen':seen=x;status='出現確認'
-  elif e['kind']=='absent':
-   if seen and (not anchor or seen>anchor):anchor=seen+(x-seen)/2;last_absent=None;seen=None;inferred=True;status='他者討伐推定'
-   elif anchor:
-    elapsed=(x-anchor).total_seconds()/60
-    if elapsed>=b:
-     if not inferred:anchor=anchor+datetime.timedelta(minutes=(a+b)/2);last_absent=None;inferred=True;status='他者討伐推定'
-     else:status='推定後不在・要確認'
-    elif elapsed>=a:last_absent=x;status='不在確認'
-   else:status='不在確認'
- if anchor is None:return dict(prob=None,earliest=None,latest=None,status=status,inferred=False)
- elapsed=(t-anchor).total_seconds()/60;p=F(elapsed,a,b)
- if last_absent:
-  old=F((last_absent-anchor).total_seconds()/60,a,b)
-  if old<1:p=max(0,min(1,(p-old)/(1-old)))
- return dict(prob=round(100*p,1),earliest=(anchor+datetime.timedelta(minutes=a)).isoformat(timespec='seconds'),latest=(anchor+datetime.timedelta(minutes=b)).isoformat(timespec='seconds'),status=status,inferred=inferred)
 @app.get('/api/forecast')
 def forecast():
  with db() as c:
-  ps=query(c,'SELECT p.*,b.name boss_name,b.image FROM places p JOIN bosses b ON b.id=p.boss_id WHERE p.active=1 AND b.active=1');es=query(c,'SELECT * FROM events')
- return jsonify([{**p,**predict(p,es)} for p in ps])
+  ps=query(c,'SELECT p.*,b.name boss_name,b.image FROM places p JOIN bosses b ON b.id=p.boss_id WHERE p.active=1 AND b.active=1');es=query(c,'SELECT * FROM events');ms=query(c,'SELECT * FROM maintenance')
+ return jsonify([{**p,**predict_forecast(p,es,maintenance=ms)} for p in ps])
 if __name__=='__main__':app.run(host='127.0.0.1',port=8080)
