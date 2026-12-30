@@ -156,6 +156,13 @@ def _advance(waiting,alive,start,end,lo,hi,half_life,maintenance):
         cursor=nxt
     return waiting,alive
 
+def latest_maintenance_end(t, maintenance):
+    """Latest maintenance end before t, using configured exceptions."""
+    windows=maintenance_windows(t-DELTA(days=15),t,maintenance)
+    ends=[end for start,end in windows if end<=t]
+    return max(ends) if ends else None
+
+
 def predict(place, events, t=None, maintenance=()):
     """Estimated probability boss is alive NOW, accounting for other players.
 
@@ -171,17 +178,30 @@ def predict(place, events, t=None, maintenance=()):
     records=sorted((e for e in events if int(e['place_id'])==int(place['id']) and parse_dt(e['at'])<=t),
                    key=lambda e:(parse_dt(e['at']),e.get('id',0)))
     waiting={};alive=0.0;cursor=None;last_anchor=None;last_kind='不明';observed=False
+    window_anchor=None
+    maintenance_end=latest_maintenance_end(t,maintenance)
+    # A maintenance-end estimate is used only if no recorded kill/absence
+    # exists after that maintenance. This is a planning assumption, not proof.
+    later_records=[e for e in records if maintenance_end and parse_dt(e['at'])>=maintenance_end and e['kind'] in ('kill','absent')]
+    if maintenance_end and not later_records:
+        cursor=maintenance_end;alive=1.0;waiting={};last_kind='メンテナンス'
+        window_anchor=maintenance_end-DELTA(minutes=hi)
     for e in records:
         x=parse_dt(e['at'])
+        if maintenance_end and not later_records and x<maintenance_end:continue
         if cursor is not None and x>cursor:
             waiting,alive=_advance(waiting,alive,cursor,x,lo,hi,half_life,maintenance)
         kind=e['kind']
         if kind=='kill':
-            waiting={0.0:1.0};alive=0.0;last_anchor=x;observed=True
+            waiting={0.0:1.0};alive=0.0;last_anchor=x;window_anchor=x;observed=True
             last_kind='討伐'
         elif kind=='seen':
             # Confirmed alive at the observation instant.
-            waiting={};alive=1.0;observed=True;last_kind='出現確認'
+            waiting={};alive=1.0;observed=True;last_kind='出現'
+            # Confirmed present: treat this instant as the latest possible
+            # spawn time, then forecast a *future* next respawn using the
+            # configured median survival time as the estimated kill delay.
+            window_anchor=x+DELTA(minutes=half_life)
         elif kind=='absent':
             # Condition on absence; no fabricated exact kill time.
             total=sum(waiting.values())
@@ -190,7 +210,10 @@ def predict(place, events, t=None, maintenance=()):
             else:
                 # No plausible waiting state: use an explicitly estimated kill.
                 waiting={0.0:1.0}
-            alive=0.0;observed=True;last_kind='不在確認'
+            alive=0.0;observed=True;last_kind='不在'
+            # The exact other-player kill time is unknown; use observation
+            # as a conservative reference for the next spawn window.
+            window_anchor=x
         cursor=x
     if cursor is None:
         return dict(prob=None,earliest=None,latest=None,status='討伐・確認履歴なし',inferred=False,
@@ -201,10 +224,10 @@ def predict(place, events, t=None, maintenance=()):
             # After a long unobserved period, use a 30-day approximation.
             cursor=t-DELTA(days=30);waiting={0.0:1.0};alive=0.0
         waiting,alive=_advance(waiting,alive,cursor,t,lo,hi,half_life,maintenance)
-    # Earliest/latest are based on last ACTUAL kill only, not a fabricated kill.
-    earliest=(last_anchor+DELTA(minutes=lo)).isoformat(timespec='seconds') if last_anchor else None
-    latest=(last_anchor+DELTA(minutes=hi)).isoformat(timespec='seconds') if last_anchor else None
+    # Window is an estimate and is refreshed on kill, sighting or absence.
+    earliest=(window_anchor+DELTA(minutes=lo)).isoformat(timespec='seconds') if window_anchor else None
+    latest=(window_anchor+DELTA(minutes=hi)).isoformat(timespec='seconds') if window_anchor else None
     return dict(prob=round(max(0,min(100,alive*100)),1),earliest=earliest,latest=latest,
-                status='現在存在確率（推定）・最終記録：'+last_kind,inferred=True,
+                status='現在存在確率（推定）：'+last_kind,inferred=False,
                 maintenance=in_maintenance(t,maintenance),confidence='estimated',
                 popularity=popularity,half_life_min=half_life)
