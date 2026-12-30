@@ -113,63 +113,98 @@ def _advance_cycles(anchor, target, maximum, maintenance):
     raise ValueError('Too many estimated cycles; check respawn time and date range')
 
 
+# Mean survival times (minutes) are INITIAL ASSUMPTIONS, not observed game statistics.
+SURVIVAL_HALF_LIFE = {'very_high':15.0, 'high':45.0, 'normal':120.0,
+                      'low':360.0, 'very_low':1440.0}
+
+def _uniform_cdf(age, lo, hi):
+    if lo==hi:return float(age>=lo)
+    return max(0.0,min(1.0,(age-lo)/(hi-lo)))
+
+def _step(waiting, alive, minutes, lo, hi, half_life, kill_allowed):
+    """Probability mass over waiting ages plus currently alive state."""
+    next_wait={};spawned=0.0
+    for age,mass in waiting.items():
+        before=_uniform_cdf(age,lo,hi)
+        after=_uniform_cdf(age+minutes,lo,hi)
+        chance=(after-before)/(1-before) if before<1 else 1.0
+        chance=max(0.0,min(1.0,chance))
+        spawned+=mass*chance
+        remaining=mass*(1-chance)
+        if remaining>1e-12:
+            key=round(age+minutes,5)
+            next_wait[key]=next_wait.get(key,0.0)+remaining
+    alive+=spawned
+    if kill_allowed:
+        killed=alive*(1-2**(-minutes/half_life))
+        alive-=killed
+        next_wait[0.0]=next_wait.get(0.0,0.0)+killed
+    return next_wait,alive
+
+def _advance(waiting,alive,start,end,lo,hi,half_life,maintenance):
+    cursor=start
+    while cursor<end:
+        nxt=min(cursor+DELTA(minutes=10),end)
+        # Maintenance intervals are handled as no-kill time. Split at exact boundaries.
+        windows=maintenance_windows(cursor-DELTA(days=2),nxt+DELTA(days=2),maintenance)
+        for a,b in windows:
+            if cursor<a<nxt:nxt=a
+            if cursor<b<nxt:nxt=b
+        middle=cursor+(nxt-cursor)/2
+        waiting,alive=_step(waiting,alive,(nxt-cursor).total_seconds()/60,
+                            lo,hi,half_life,not in_maintenance(middle,maintenance))
+        cursor=nxt
+    return waiting,alive
+
 def predict(place, events, t=None, maintenance=()):
+    """Estimated probability boss is alive NOW, accounting for other players.
+
+    Spawn is uniform within the configured min/max. After spawning, the
+    time until an unobserved kill is exponential with a configurable half-life.
+    Kills reset the respawn clock; observed presence/absence condition state.
+    """
     t=parse_dt(t or datetime_module.datetime.now(JST))
-    a=int(place['min_min']);b=int(place['max_min'])
-    if a<0 or b<a:raise ValueError('Invalid respawn range')
-    anchor=None;absent=None;seen=None;inferred=False;status='不明'
-    seq=sorted((e for e in events if int(e['place_id'])==int(place['id']) and parse_dt(e['at'])<=t),
-               key=lambda e:(parse_dt(e['at']),e.get('id',0)))
-    for e in seq:
-        x=parse_dt(e['at']);kind=e['kind']
-        if anchor is not None:
-            new_anchor,cycles,_=_advance_cycles(anchor,x,b,maintenance)
-            if cycles:
-                anchor=new_anchor;absent=None;seen=None;inferred=True
-                status='他者討伐推定（周期更新）'
+    lo=int(place['min_min']);hi=int(place['max_min'])
+    if lo<0 or hi<lo:raise ValueError('Invalid respawn range')
+    popularity=place.get('popularity') or 'normal'
+    half_life=SURVIVAL_HALF_LIFE.get(popularity,SURVIVAL_HALF_LIFE['normal'])
+    records=sorted((e for e in events if int(e['place_id'])==int(place['id']) and parse_dt(e['at'])<=t),
+                   key=lambda e:(parse_dt(e['at']),e.get('id',0)))
+    waiting={};alive=0.0;cursor=None;last_anchor=None;last_kind='不明';observed=False
+    for e in records:
+        x=parse_dt(e['at'])
+        if cursor is not None and x>cursor:
+            waiting,alive=_advance(waiting,alive,cursor,x,lo,hi,half_life,maintenance)
+        kind=e['kind']
         if kind=='kill':
-            anchor=x;absent=None;seen=None;inferred=False;status='討伐'
+            waiting={0.0:1.0};alive=0.0;last_anchor=x;observed=True
+            last_kind='討伐'
         elif kind=='seen':
-            seen=x;absent=None;status='出現確認済み（現在の存在は未保証）'
+            # Confirmed alive at the observation instant.
+            waiting={};alive=1.0;observed=True;last_kind='出現確認'
         elif kind=='absent':
-            if seen is not None and x>seen:
-                estimate=seen+(x-seen)/2
-                anchor,_=_adjust_estimate_for_maintenance(estimate,maintenance)
-                seen=None;absent=None;inferred=True;status='他者討伐推定（出現確認から）'
-            elif anchor is not None:
-                elapsed=(x-anchor).total_seconds()/60
-                if a<=elapsed<b:
-                    absent=x;status='不在確認'
-                elif elapsed<a:status='最短再出現前に不在'
-                elif elapsed>=b and elapsed<b+90:
-                    # Absent during post-maximum decline, before the next
-                    # automatic cycle: infer a kill half the respawn range
-                    # before the absence observation.
-                    estimate=x-DELTA(minutes=(b-a)/2)
-                    anchor,_=_adjust_estimate_for_maintenance(estimate,maintenance)
-                    absent=None;seen=None;inferred=True
-                    status='他者討伐推定（不在時刻から）'
-                else:status='最長再出現後・減衰中'
-            else:status='不在確認（基準時刻不明）'
-    if anchor is None:
-        return dict(prob=None,earliest=None,latest=None,status=status,inferred=False,
-                    maintenance=in_maintenance(t,maintenance),confidence='unknown')
-    anchor,cycles,pending=_advance_cycles(anchor,t,b,maintenance)
-    if cycles:
-        inferred=True;absent=None;seen=None;status='他者討伐推定（周期更新）'
-    elapsed=(t-anchor).total_seconds()/60
-    earliest=anchor+DELTA(minutes=a);latest=anchor+DELTA(minutes=b)
-    if pending:
-        probability=0.10
-        status='推定討伐時刻待ち（メンテナンス補正含む）'
-    elif seen is not None and seen>=anchor:
-        probability=1.0
-    elif elapsed>=b:
-        probability=declining_percent(elapsed,b)/100.0
-    else:
-        absent_elapsed=(absent-anchor).total_seconds()/60 if absent else None
-        probability=conditional(elapsed,a,b,absent_elapsed)
-    return dict(prob=round(probability*100,1) if probability is not None else None,
-                earliest=earliest.isoformat(timespec='seconds'),latest=latest.isoformat(timespec='seconds'),
-                status=status,inferred=inferred,maintenance=in_maintenance(t,maintenance),
-                confidence='estimated' if inferred else 'observed')
+            # Condition on absence; no fabricated exact kill time.
+            total=sum(waiting.values())
+            if total>1e-10:
+                waiting={age:mass/total for age,mass in waiting.items()}
+            else:
+                # No plausible waiting state: use an explicitly estimated kill.
+                waiting={0.0:1.0}
+            alive=0.0;observed=True;last_kind='不在確認'
+        cursor=x
+    if cursor is None:
+        return dict(prob=None,earliest=None,latest=None,status='討伐・確認履歴なし',inferred=False,
+                    maintenance=in_maintenance(t,maintenance),confidence='unknown',
+                    popularity=popularity,half_life_min=half_life)
+    if t>cursor:
+        if t-cursor>DELTA(days=30):
+            # After a long unobserved period, use a 30-day approximation.
+            cursor=t-DELTA(days=30);waiting={0.0:1.0};alive=0.0
+        waiting,alive=_advance(waiting,alive,cursor,t,lo,hi,half_life,maintenance)
+    # Earliest/latest are based on last ACTUAL kill only, not a fabricated kill.
+    earliest=(last_anchor+DELTA(minutes=lo)).isoformat(timespec='seconds') if last_anchor else None
+    latest=(last_anchor+DELTA(minutes=hi)).isoformat(timespec='seconds') if last_anchor else None
+    return dict(prob=round(max(0,min(100,alive*100)),1),earliest=earliest,latest=latest,
+                status='現在存在確率（推定）・最終記録：'+last_kind,inferred=True,
+                maintenance=in_maintenance(t,maintenance),confidence='estimated',
+                popularity=popularity,half_life_min=half_life)

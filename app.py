@@ -25,8 +25,12 @@ with db() as c:
  for table in ('bosses','places','characters','items','boss_items','maintenance','events'):
   cols=[r[1] for r in c.execute('PRAGMA table_info('+table+')')]
   if 'version' not in cols:c.execute('ALTER TABLE '+table+' ADD COLUMN version INTEGER NOT NULL DEFAULT 1')
+  if table=='bosses':
+   if 'card_price' not in cols:c.execute('ALTER TABLE bosses ADD COLUMN card_price INTEGER')
+   if 'card_price_date' not in cols:c.execute('ALTER TABLE bosses ADD COLUMN card_price_date TEXT')
+  if table=='places' and 'popularity' not in cols:c.execute("ALTER TABLE places ADD COLUMN popularity TEXT NOT NULL DEFAULT 'normal'")
 
-FIELDS={'bosses':['name','image','hp','element','skills','memo','active'],'places':['boss_id','map_name','map_code','min_min','max_min','active'],'characters':['name','owner','job','active'],'items':['name'],'boss_items':['boss_id','item_id','kind','rate','source'],'maintenance':['start_at','end_at','kind','memo']}
+FIELDS={'bosses':['name','image','hp','element','skills','memo','card_price','card_price_date','active'],'places':['boss_id','map_name','map_code','min_min','max_min','popularity','active'],'characters':['name','owner','job','active'],'items':['name'],'boss_items':['boss_id','item_id','kind','rate','source'],'maintenance':['start_at','end_at','kind','memo']}
 @app.get('/')
 def index():return render_template('index.html')
 @app.get('/images/<path:name>')
@@ -48,6 +52,15 @@ def master(table):
   if table=='places':assert 0<=int(d['min_min'])<=int(d['max_min'])<=100000
   if table=='boss_items' and d.get('rate') not in (None,''):assert 0<=float(d['rate'])<=100
   if table=='maintenance':assert dt(d['start_at'])<dt(d['end_at'])
+  if table=='places':assert d.get('popularity','normal') in ('very_high','high','normal','low','very_low')
+  if table=='bosses':
+   price=d.get('card_price')
+   if price in ('',None):d['card_price']=None
+   else:
+    assert isinstance(price,int) and not isinstance(price,bool) and 0<=price<=999999999999999
+   day=d.get('card_price_date') or None
+   if day:datetime.date.fromisoformat(day)
+   d['card_price_date']=day
   values=[d.get(f) for f in fs]
   with db() as c:
    if d.get('id'):
@@ -57,7 +70,7 @@ def master(table):
     ident=d['id']
    else:ident=c.execute('INSERT INTO '+table+' ('+','.join(fs)+') VALUES ('+','.join('?' for f in fs)+')',values).lastrowid
   return jsonify(id=ident)
- except (AssertionError,ValueError,KeyError,sqlite3.Error,TypeError):return jsonify(error='入力値・重複を確認してください'),400
+ except (AssertionError,ValueError,KeyError,sqlite3.Error,TypeError,OverflowError):return jsonify(error='入力値・重複を確認してください'),400
 @app.post('/api/event')
 def event():
  d=request.get_json()
