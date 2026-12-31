@@ -1,4 +1,5 @@
 import sqlite3,datetime,json,uuid,os,time,logging
+from collections import defaultdict
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from flask import Flask,request,jsonify,render_template,send_from_directory
@@ -160,5 +161,10 @@ def backup():
 def forecast():
  with db() as c:
   ps=query(c,'SELECT p.*,b.name boss_name,b.image FROM places p JOIN bosses b ON b.id=p.boss_id WHERE p.active=1 AND b.active=1');es=query(c,'SELECT * FROM events');ms=query(c,'SELECT * FROM maintenance')
- return jsonify([{**p,**predict_forecast(p,es,maintenance=ms)} for p in ps])
+ by_place=defaultdict(list)
+ for e in es:by_place[e['place_id']].append(e)
+ forecast_start=time.perf_counter()
+ result=[{**p,**predict_forecast(p,by_place[p['id']],maintenance=ms)} for p in ps]
+ app.logger.info('FORECAST places=%s events=%s compute_ms=%.1f',len(ps),len(es),(time.perf_counter()-forecast_start)*1000)
+ return jsonify(result)
 if __name__=='__main__':app.run(host='127.0.0.1',port=8080)

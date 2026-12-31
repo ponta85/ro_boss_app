@@ -142,19 +142,67 @@ def _step(waiting, alive, minutes, lo, hi, half_life, kill_allowed):
     return next_wait,alive
 
 def _advance(waiting,alive,start,end,lo,hi,half_life,maintenance):
-    cursor=start
+    # Build maintenance intervals once, not twice for each ten-minute step.
+    windows=maintenance_windows(start-DELTA(days=2),end+DELTA(days=2),maintenance)
+    cursor=start; wi=0
     while cursor<end:
+        while wi<len(windows) and windows[wi][1]<=cursor:wi+=1
         nxt=min(cursor+DELTA(minutes=10),end)
-        # Maintenance intervals are handled as no-kill time. Split at exact boundaries.
-        windows=maintenance_windows(cursor-DELTA(days=2),nxt+DELTA(days=2),maintenance)
-        for a,b in windows:
+        if wi<len(windows):
+            a,b=windows[wi]
             if cursor<a<nxt:nxt=a
             if cursor<b<nxt:nxt=b
-        middle=cursor+(nxt-cursor)/2
+        midpoint=cursor+(nxt-cursor)/2
+        blocked=wi<len(windows) and windows[wi][0]<=midpoint<windows[wi][1]
         waiting,alive=_step(waiting,alive,(nxt-cursor).total_seconds()/60,
-                            lo,hi,half_life,not in_maintenance(middle,maintenance))
+                            lo,hi,half_life,not blocked)
         cursor=nxt
     return waiting,alive
+
+def _next_spawn_peak(waiting,alive,now,lo,hi,half_life,maintenance):
+    """Find the 60-minute future interval with the most expected spawn events.
+    This is a model-based peak window, not a confidence interval.
+    """
+    w=dict(waiting);a=alive
+    horizon=max(24*60,hi*3,round(half_life*3))
+    horizon=min(horizon,7*24*60)
+    start=now;end=now+DELTA(minutes=horizon)
+    windows=maintenance_windows(start-DELTA(days=2),end+DELTA(days=2),maintenance)
+    bins=[];wi=0;cursor=start
+    while cursor<end:
+        while wi<len(windows) and windows[wi][1]<=cursor:wi+=1
+        nxt=min(cursor+DELTA(minutes=10),end)
+        if wi<len(windows):
+            mstart,mend=windows[wi]
+            if cursor<mstart<nxt:nxt=mstart
+            if cursor<mend<nxt:nxt=mend
+        duration=(nxt-cursor).total_seconds()/60
+        spawn_mass=0.0;next_w={}
+        for age,mass in w.items():
+            before=_uniform_cdf(age,lo,hi);after=_uniform_cdf(age+duration,lo,hi)
+            chance=max(0.0,min(1.0,(after-before)/(1-before))) if before<1 else 1.0
+            spawn_mass+=mass*chance
+            remainder=mass*(1-chance)
+            if remainder>1e-12:
+                key=round(age+duration,5);next_w[key]=next_w.get(key,0)+remainder
+        a+=spawn_mass
+        midpoint=cursor+(nxt-cursor)/2
+        blocked=wi<len(windows) and windows[wi][0]<=midpoint<windows[wi][1]
+        if not blocked:
+            killed=a*(1-2**(-duration/half_life));a-=killed
+            next_w[0.0]=next_w.get(0.0,0.0)+killed
+        w=next_w;bins.append((cursor,nxt,spawn_mass));cursor=nxt
+    if not bins:return None,None
+    # Compare rolling one-hour intervals (six ten-minute bins).
+    best=(-1,None,None)
+    j=0;rolling=0.0
+    for i in range(len(bins)):
+        until=bins[i][0]+DELTA(hours=1)
+        while j<len(bins) and bins[j][0]<until:
+            rolling+=bins[j][2];j+=1
+        if rolling>best[0]:best=(rolling,bins[i][0],min(until,end))
+        rolling-=bins[i][2]
+    return best[1],best[2]
 
 def latest_maintenance_end(t, maintenance):
     """Latest maintenance end before t, using configured exceptions."""
@@ -225,7 +273,8 @@ def predict(place, events, t=None, maintenance=()):
             cursor=t-DELTA(days=30);waiting={0.0:1.0};alive=0.0
         waiting,alive=_advance(waiting,alive,cursor,t,lo,hi,half_life,maintenance)
     # A confirmed kill anchors its original respawn window until its maximum.
-    fixed=last_real_kill is not None and t<=last_real_kill+DELTA(minutes=hi) and last_kind=='討伐'
+    fixed=(last_real_kill is not None and last_kind=='討伐'
+           and t<=last_real_kill+DELTA(minutes=hi))
     prob=max(0.0,min(100.0,alive*100.0))
     if fixed:
         earliest=(last_real_kill+DELTA(minutes=lo)).isoformat(timespec='seconds')
@@ -233,20 +282,22 @@ def predict(place, events, t=None, maintenance=()):
         window_mode='confirmed'
         patrol_at=last_real_kill+DELTA(minutes=hi if popularity in ('normal','low','very_low') else lo)
     else:
-        # Estimate the next kill time from the mixture of currently alive and waiting states.
-        # Conditional future spawn window, not a guaranteed 80% confidence interval.
-        waiting_mass=sum(waiting.values())
-        # For waiting cycles, estimate the last kill as now minus elapsed waiting age.
-        anchor_minutes=sum(mass*age for age,mass in waiting.items())
-        # For alive state, the median remaining survival is half_life.
-        offset=alive*half_life-anchor_minutes
-        estimate=t+DELTA(minutes=offset)
-        estimate,_=_adjust_estimate_for_maintenance(estimate,maintenance)
-        earliest=(estimate+DELTA(minutes=lo)).isoformat(timespec='seconds')
-        latest=(estimate+DELTA(minutes=hi)).isoformat(timespec='seconds')
         window_mode='likely_alive' if prob>=70 else 'possible' if prob>=30 else 'predicted'
+        # If likely alive NOW, showing a future respawn date is misleading.
+        # The dashboard should recommend checking now, not fabricate a future date.
+        if prob>=70:
+            earliest=latest=None
+        else:
+            peak_start,peak_end=_next_spawn_peak(waiting,alive,t,lo,hi,half_life,maintenance)
+            earliest=peak_start.isoformat(timespec='seconds') if peak_start else None
+            latest=peak_end.isoformat(timespec='seconds') if peak_end else None
         patrol_at=None
-    patrol_due=bool(last_real_kill and last_kind=='討伐' and t>=last_real_kill+DELTA(minutes=hi if popularity in ('normal','low','very_low') else lo) and not in_maintenance(t,maintenance))
+    # Badge only for the immediately upcoming cycle anchored by an actual kill.
+    # Once the maximum respawn time has passed, this is no longer a known cycle.
+    patrol_due=bool(last_real_kill and last_kind=='討伐'
+                    and t>=last_real_kill+DELTA(minutes=hi if popularity in ('normal','low','very_low') else lo)
+                    and t<last_real_kill+DELTA(minutes=hi+lo)
+                    and not in_maintenance(t,maintenance))
     return dict(prob=round(max(0,min(100,alive*100)),1),earliest=earliest,latest=latest,
                   status='現在存在確率（推定）：'+last_kind,inferred=False,
                   maintenance=in_maintenance(t,maintenance),confidence='estimated',
