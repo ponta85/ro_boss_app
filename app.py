@@ -1,10 +1,30 @@
-import sqlite3,datetime,json,uuid,os
+import sqlite3,datetime,json,uuid,os,time,logging
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from flask import Flask,request,jsonify,render_template,send_from_directory
 from forecast_engine import predict as predict_forecast, in_maintenance
 P=Path(__file__).parent; D=P/'data'; D.mkdir(exist_ok=True); (D/'images').mkdir(exist_ok=True)
 DB=D/'boss.db'; app=Flask(__name__); app.config['MAX_CONTENT_LENGTH']=3*1024*1024
 JST=datetime.timezone(datetime.timedelta(hours=9))
+
+# File logging: 5 MB per file, retain 5 backups.
+LOG_DIR=P/'logs'
+LOG_DIR.mkdir(exist_ok=True)
+log_handler=RotatingFileHandler(LOG_DIR/'performance.log',maxBytes=5*1024*1024,backupCount=5,encoding='utf-8')
+log_handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
+log_handler.setLevel(logging.INFO)
+app.logger.addHandler(log_handler)
+app.logger.setLevel(logging.INFO)
+@app.before_request
+def start_request_timer():
+ request.environ['ro_start']=time.perf_counter()
+@app.after_request
+def finish_request_timer(response):
+ elapsed=(time.perf_counter()-request.environ.get('ro_start',time.perf_counter()))*1000
+ response.headers['Server-Timing']=f'app;dur={elapsed:.1f}'
+ app.logger.info('PERF %s %s status=%s server_ms=%.1f',request.method,request.path,response.status_code,elapsed)
+ return response
+
 def now(): return datetime.datetime.now(JST)
 def dt(s):
  x=datetime.datetime.fromisoformat(s); return x.replace(tzinfo=JST) if x.tzinfo is None else x.astimezone(JST)

@@ -178,7 +178,7 @@ def predict(place, events, t=None, maintenance=()):
     records=sorted((e for e in events if int(e['place_id'])==int(place['id']) and parse_dt(e['at'])<=t),
                    key=lambda e:(parse_dt(e['at']),e.get('id',0)))
     waiting={};alive=0.0;cursor=None;last_anchor=None;last_kind='不明';observed=False
-    window_anchor=None
+    window_anchor=None;last_real_kill=None
     maintenance_end=latest_maintenance_end(t,maintenance)
     # A maintenance-end estimate is used only if no recorded kill/absence
     # exists after that maintenance. This is a planning assumption, not proof.
@@ -193,7 +193,7 @@ def predict(place, events, t=None, maintenance=()):
             waiting,alive=_advance(waiting,alive,cursor,x,lo,hi,half_life,maintenance)
         kind=e['kind']
         if kind=='kill':
-            waiting={0.0:1.0};alive=0.0;last_anchor=x;window_anchor=x;observed=True
+            waiting={0.0:1.0};alive=0.0;last_anchor=x;window_anchor=x;last_real_kill=x;observed=True
             last_kind='討伐'
         elif kind=='seen':
             # Confirmed alive at the observation instant.
@@ -224,10 +224,30 @@ def predict(place, events, t=None, maintenance=()):
             # After a long unobserved period, use a 30-day approximation.
             cursor=t-DELTA(days=30);waiting={0.0:1.0};alive=0.0
         waiting,alive=_advance(waiting,alive,cursor,t,lo,hi,half_life,maintenance)
-    # Window is an estimate and is refreshed on kill, sighting or absence.
-    earliest=(window_anchor+DELTA(minutes=lo)).isoformat(timespec='seconds') if window_anchor else None
-    latest=(window_anchor+DELTA(minutes=hi)).isoformat(timespec='seconds') if window_anchor else None
+    # A confirmed kill anchors its original respawn window until its maximum.
+    fixed=last_real_kill is not None and t<=last_real_kill+DELTA(minutes=hi) and last_kind=='討伐'
+    prob=max(0.0,min(100.0,alive*100.0))
+    if fixed:
+        earliest=(last_real_kill+DELTA(minutes=lo)).isoformat(timespec='seconds')
+        latest=(last_real_kill+DELTA(minutes=hi)).isoformat(timespec='seconds')
+        window_mode='confirmed'
+        patrol_at=last_real_kill+DELTA(minutes=hi if popularity in ('normal','low','very_low') else lo)
+    else:
+        # Estimate the next kill time from the mixture of currently alive and waiting states.
+        # Conditional future spawn window, not a guaranteed 80% confidence interval.
+        waiting_mass=sum(waiting.values())
+        # For waiting cycles, estimate the last kill as now minus elapsed waiting age.
+        anchor_minutes=sum(mass*age for age,mass in waiting.items())
+        # For alive state, the median remaining survival is half_life.
+        offset=alive*half_life-anchor_minutes
+        estimate=t+DELTA(minutes=offset)
+        estimate,_=_adjust_estimate_for_maintenance(estimate,maintenance)
+        earliest=(estimate+DELTA(minutes=lo)).isoformat(timespec='seconds')
+        latest=(estimate+DELTA(minutes=hi)).isoformat(timespec='seconds')
+        window_mode='likely_alive' if prob>=70 else 'possible' if prob>=30 else 'predicted'
+        patrol_at=None
+    patrol_due=bool(last_real_kill and last_kind=='討伐' and t>=last_real_kill+DELTA(minutes=hi if popularity in ('normal','low','very_low') else lo) and not in_maintenance(t,maintenance))
     return dict(prob=round(max(0,min(100,alive*100)),1),earliest=earliest,latest=latest,
-                status='現在存在確率（推定）：'+last_kind,inferred=False,
-                maintenance=in_maintenance(t,maintenance),confidence='estimated',
-                popularity=popularity,half_life_min=half_life)
+                  status='現在存在確率（推定）：'+last_kind,inferred=False,
+                  maintenance=in_maintenance(t,maintenance),confidence='estimated',
+                  popularity=popularity,half_life_min=half_life,window_mode=window_mode,patrol_at=patrol_at.isoformat(timespec='seconds') if patrol_at else None,patrol_due=patrol_due)
