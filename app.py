@@ -1,4 +1,4 @@
-import sqlite3,datetime,json,uuid,os,time,logging
+import sqlite3,datetime,json,uuid,os,time,logging,threading
 from collections import defaultdict
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -51,6 +51,26 @@ with db() as c:
    if 'card_price_date' not in cols:c.execute('ALTER TABLE bosses ADD COLUMN card_price_date TEXT')
   if table=='places' and 'popularity' not in cols:c.execute("ALTER TABLE places ADD COLUMN popularity TEXT NOT NULL DEFAULT 'normal'")
 
+# Forecast results are shared across requests. Mutations invalidate the cache.
+_forecast_lock=threading.RLock()
+_forecast_cache={'expires':0.0,'generation':-1,'result':None}
+_forecast_generation=0
+
+def invalidate_forecast():
+ global _forecast_generation
+ # Do not wait for an expensive forecast while acknowledging a write.
+ _forecast_generation+=1
+ _forecast_cache['expires']=0.0
+
+@app.get('/api/master-data')
+def master_data():
+ with db() as c:
+  return jsonify(bosses=query(c,'SELECT * FROM bosses'),
+                 places=query(c,'SELECT p.*,b.name boss_name,b.image FROM places p JOIN bosses b ON b.id=p.boss_id'),
+                 characters=query(c,'SELECT * FROM characters'),items=query(c,'SELECT * FROM items'),
+                 boss_items=query(c,'SELECT bi.*,i.name item_name FROM boss_items bi JOIN items i ON i.id=bi.item_id'),
+                 maintenance=query(c,'SELECT * FROM maintenance'))
+
 FIELDS={'bosses':['name','image','hp','element','skills','memo','card_price','card_price_date','active'],'places':['boss_id','map_name','map_code','min_min','max_min','popularity','active'],'characters':['name','owner','job','active'],'items':['name'],'boss_items':['boss_id','item_id','kind','rate','source'],'maintenance':['start_at','end_at','kind','memo']}
 @app.get('/')
 def index():return render_template('index.html')
@@ -90,6 +110,7 @@ def master(table):
     if cur.rowcount!=1:return jsonify(error='別の端末で変更済みです。再読み込みしてください',code='conflict'),409
     ident=d['id']
    else:ident=c.execute('INSERT INTO '+table+' ('+','.join(fs)+') VALUES ('+','.join('?' for f in fs)+')',values).lastrowid
+  invalidate_forecast()
   return jsonify(id=ident)
  except (AssertionError,ValueError,KeyError,sqlite3.Error,TypeError,OverflowError):return jsonify(error='入力値・重複を確認してください'),400
 @app.post('/api/event')
@@ -113,6 +134,7 @@ def event():
    for it in d.get('items',[]) if d['kind']=='kill' else []:
     qty=int(it['qty']);assert 1<=qty<=9999
     c.execute('INSERT INTO event_items(event_id,item_id,kind,qty) VALUES(?,?,?,?)',(ident,it['item_id'],it['kind'],qty))
+  invalidate_forecast()
   return jsonify(id=ident)
  except (AssertionError,ValueError,KeyError,sqlite3.Error,TypeError):return jsonify(error='記録内容を確認してください'),400
 @app.delete('/api/event/<int:id>')
@@ -122,6 +144,7 @@ def delete(id):
  with db() as c:
   cur=c.execute('DELETE FROM events WHERE id=? AND version=?',(id,v))
   if cur.rowcount!=1:return jsonify(error='別の端末で変更済みです。再読み込みしてください',code='conflict'),409
+ invalidate_forecast()
  return jsonify(ok=True)
 @app.delete('/api/master/<table>/<int:ident>')
 def delete_master(table,ident):
@@ -145,6 +168,7 @@ def delete_master(table,ident):
      return jsonify(error='獲得履歴で使用されているため削除できません'),409
    cur=c.execute('DELETE FROM '+table+' WHERE id=? AND version=?',(ident,version))
    if cur.rowcount!=1:return jsonify(error='別の端末で変更済みか、削除されています',code='conflict'),409
+  invalidate_forecast()
   return jsonify(ok=True)
  except sqlite3.IntegrityError:
   return jsonify(error='関連データがあるため削除できません'),409
@@ -159,12 +183,28 @@ def backup():
  except (OSError,AssertionError,sqlite3.Error):return jsonify(error='バックアップ先を確認してください'),400
 @app.get('/api/forecast')
 def forecast():
- with db() as c:
-  ps=query(c,'SELECT p.*,b.name boss_name,b.image FROM places p JOIN bosses b ON b.id=p.boss_id WHERE p.active=1 AND b.active=1');es=query(c,'SELECT * FROM events');ms=query(c,'SELECT * FROM maintenance')
- by_place=defaultdict(list)
- for e in es:by_place[e['place_id']].append(e)
- forecast_start=time.perf_counter()
- result=[{**p,**predict_forecast(p,by_place[p['id']],maintenance=ms)} for p in ps]
- app.logger.info('FORECAST places=%s events=%s compute_ms=%.1f',len(ps),len(es),(time.perf_counter()-forecast_start)*1000)
- return jsonify(result)
+ # Cache for 60 seconds, but invalidate immediately on any relevant mutation.
+ # RLock prevents duplicate heavy calculations from simultaneous browser requests.
+ with _forecast_lock:
+  current=time.monotonic()
+  if (_forecast_cache['result'] is not None and current<_forecast_cache['expires']
+      and _forecast_cache['generation']==_forecast_generation):
+   app.logger.info('FORECAST cache=hit places=%s',len(_forecast_cache['result']))
+   return jsonify(_forecast_cache['result'])
+  requested_generation=_forecast_generation
+  with db() as c:
+   ps=query(c,'SELECT p.*,b.name boss_name,b.image FROM places p JOIN bosses b ON b.id=p.boss_id WHERE p.active=1 AND b.active=1')
+   es=query(c,'SELECT * FROM events')
+   ms=query(c,'SELECT * FROM maintenance')
+  by_place=defaultdict(list)
+  for e in es:by_place[e['place_id']].append(e)
+  forecast_start=time.perf_counter()
+  # Use one reference timestamp for all maps in the same response.
+  reference_time=now()
+  result=[{**place,**predict_forecast(place,by_place[place['id']],t=reference_time,maintenance=ms)} for place in ps]
+  elapsed=(time.perf_counter()-forecast_start)*1000
+  if requested_generation==_forecast_generation:
+   _forecast_cache.update(result=result,generation=requested_generation,expires=time.monotonic()+60)
+  app.logger.info('FORECAST cache=miss places=%s events=%s compute_ms=%.1f',len(ps),len(es),elapsed)
+  return jsonify(result)
 if __name__=='__main__':app.run(host='127.0.0.1',port=8080)
