@@ -1,5 +1,6 @@
 """RO boss forecast. All datetimes are JST-aware; probabilities are model estimates."""
 import datetime as datetime_module
+from functools import lru_cache
 
 JST = datetime_module.timezone(datetime_module.timedelta(hours=9))
 DELTA = datetime_module.timedelta
@@ -117,6 +118,7 @@ def _advance_cycles(anchor, target, maximum, maintenance):
 SURVIVAL_HALF_LIFE = {'very_high':15.0, 'high':45.0, 'normal':120.0,
                       'low':360.0, 'very_low':1440.0}
 
+@lru_cache(maxsize=500000)
 def _uniform_cdf(age, lo, hi):
     if lo==hi:return float(age>=lo)
     return max(0.0,min(1.0,(age-lo)/(hi-lo)))
@@ -223,19 +225,19 @@ def predict(place, events, t=None, maintenance=()):
     if lo<0 or hi<lo:raise ValueError('Invalid respawn range')
     popularity=place.get('popularity') or 'normal'
     half_life=SURVIVAL_HALF_LIFE.get(popularity,SURVIVAL_HALF_LIFE['normal'])
-    records=sorted((e for e in events if int(e['place_id'])==int(place['id']) and parse_dt(e['at'])<=t),
-                   key=lambda e:(parse_dt(e['at']),e.get('id',0)))
+    records=sorted(((parse_dt(e['at']),e) for e in events if int(e['place_id'])==int(place['id'])),
+                   key=lambda pair:(pair[0],pair[1].get('id',0)))
+    records=[(at,e) for at,e in records if at<=t]
     waiting={};alive=0.0;cursor=None;last_anchor=None;last_kind='不明';observed=False
     window_anchor=None;last_real_kill=None
     maintenance_end=latest_maintenance_end(t,maintenance)
     # A maintenance-end estimate is used only if no recorded kill/absence
     # exists after that maintenance. This is a planning assumption, not proof.
-    later_records=[e for e in records if maintenance_end and parse_dt(e['at'])>=maintenance_end and e['kind'] in ('kill','absent')]
+    later_records=[e for at,e in records if maintenance_end and at>=maintenance_end and e['kind'] in ('kill','absent')]
     if maintenance_end and not later_records:
         cursor=maintenance_end;alive=1.0;waiting={};last_kind='メンテナンス'
         window_anchor=maintenance_end-DELTA(minutes=hi)
-    for e in records:
-        x=parse_dt(e['at'])
+    for x,e in records:
         if maintenance_end and not later_records and x<maintenance_end:continue
         if cursor is not None and x>cursor:
             waiting,alive=_advance(waiting,alive,cursor,x,lo,hi,half_life,maintenance)
